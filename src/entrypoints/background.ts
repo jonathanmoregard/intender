@@ -467,6 +467,7 @@ export default defineBackground(async () => {
         kind: 'allow';
         reason:
           | 'same-scope'
+          | 'background-link-same-scope'
           | 'intention-completed'
           | 'active-tab-same-scope'
           | 'no-match';
@@ -484,6 +485,40 @@ export default defineBackground(async () => {
       decision: NavigationDecision;
     }
   >();
+
+  /**
+   * Links opened into a background tab (middle-click, ctrl-click, "open link
+   * in new tab"), by the tab the link was in, until the new tab shows its
+   * first page.
+   *
+   * A background tab opened from a page in a scope is the user staying in
+   * that scope. Chrome reports both facts with the tab itself: the source in
+   * webNavigation.onCreatedNavigationTarget, and that it opened in the
+   * background as tabs.onCreated's `active`. The active-tab rule in
+   * decideNavigation answers the same question by reconstructing window focus
+   * from a lossy event stream - Chrome on Linux can report focus leaving and
+   * never report it returning, and a restarted worker may find no window
+   * reported focused - and then blocks the user's own link.
+   *
+   * A link opened in the foreground (target=_blank, a new window) is not
+   * covered: it prompts, as it always has. The source vouches only for the new
+   * tab's first page; after that the tab's own page is the source, as for any
+   * other navigation.
+   */
+  const linkSourceByTabId = new Map<TabId, TabId>();
+  const openedInBackground = new Set<TabId>();
+
+  const forgetLinkSource = (tabId: TabId) => {
+    linkSourceByTabId.delete(tabId);
+    openedInBackground.delete(tabId);
+  };
+
+  const backgroundLinkSourceUrl = (tabId: number): string | null => {
+    const id = numberToTabId(tabId);
+    const source = linkSourceByTabId.get(id);
+    if (source === undefined || !openedInBackground.has(id)) return null;
+    return tabUrlMap.get(source) ?? null;
+  };
 
   function getActiveTabSnapshot(navigationTabId: number): {
     isNavigationTabActive: boolean;
@@ -543,6 +578,16 @@ export default defineBackground(async () => {
     const targetScope = lookupIntentionScopeId(targetUrl);
     if (sourceScope && targetScope && sourceScope === targetScope) {
       return { kind: 'allow', reason: 'same-scope' };
+    }
+
+    // A link opened into a background tab from the same scope - see
+    // linkSourceByTabId.
+    const linkSourceUrl = backgroundLinkSourceUrl(tabId);
+    const linkSourceScope = linkSourceUrl
+      ? lookupIntentionScopeId(linkSourceUrl)
+      : null;
+    if (linkSourceScope && targetScope && linkSourceScope === targetScope) {
+      return { kind: 'allow', reason: 'background-link-same-scope' };
     }
 
     // Intention completion allow (explicit token)
@@ -953,6 +998,10 @@ export default defineBackground(async () => {
   // Track new tabs to initialize cache
   browser.tabs.onCreated.addListener(tab => {
     trackTabAudibility(tab);
+    // See linkSourceByTabId. Only an explicit false counts as background.
+    if (tab.id !== undefined && tab.active === false) {
+      openedInBackground.add(numberToTabId(tab.id));
+    }
     if (tab.id !== undefined && typeof tab.url === 'string') {
       tabUrlMap.set(numberToTabId(tab.id), tab.url);
       debugLog('[Intender] Tab created, cached URL:', {
@@ -961,6 +1010,21 @@ export default defineBackground(async () => {
       });
       persistSession();
     }
+  });
+
+  // A link opened into a new tab - see linkSourceByTabId. Unlike
+  // tabs.onCreated's openerTabId, which Chrome also sets on a blank new tab
+  // opened beside the active one, this fires only when a navigation in the
+  // source tab created the new tab.
+  browser.webNavigation.onCreatedNavigationTarget.addListener(details => {
+    linkSourceByTabId.set(
+      numberToTabId(details.tabId),
+      numberToTabId(details.sourceTabId)
+    );
+    debugLog('[Intender] Tab opened from a link:', {
+      tabId: details.tabId,
+      sourceTabId: details.sourceTabId,
+    });
   });
 
   // Update cache when navigation is committed (reliable source of truth)
@@ -1014,6 +1078,8 @@ export default defineBackground(async () => {
         cameFromIntentionPage,
       });
     tabUrlMap.set(tabId, details.url);
+    // A link source vouches for the first page only; this tab now has its own.
+    if (details.url !== 'about:blank') forgetLinkSource(tabId);
     persistSession();
 
     if (decision.kind === 'block_redirect') {
@@ -1083,6 +1149,7 @@ export default defineBackground(async () => {
     intentionScopePerTabId.delete(tId);
     lastRedirectAtByTabId.delete(tId);
     pendingNavigations.delete(tabId);
+    forgetLinkSource(tId);
     for (const [windowId, activeTabId] of lastActiveTabIdByWindow) {
       if (activeTabId === tId) lastActiveTabIdByWindow.delete(windowId);
     }
@@ -1113,6 +1180,7 @@ export default defineBackground(async () => {
     audibleTabIds.delete(removed);
     pendingNavigations.delete(removedTabId);
     pendingNavigations.delete(addedTabId);
+    forgetLinkSource(removed);
     for (const [windowId, activeTabId] of lastActiveTabIdByWindow) {
       if (activeTabId === removed) lastActiveTabIdByWindow.set(windowId, added);
     }

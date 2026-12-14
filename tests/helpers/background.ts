@@ -163,6 +163,7 @@ export async function startBackground(
       onCommitted: event(),
       onHistoryStateUpdated: event(),
       onReferenceFragmentUpdated: event(),
+      onCreatedNavigationTarget: event(),
       onErrorOccurred: event(),
     },
   };
