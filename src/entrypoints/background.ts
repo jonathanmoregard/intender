@@ -507,10 +507,22 @@ export default defineBackground(async () => {
    */
   const linkSourceByTabId = new Map<TabId, TabId>();
   const openedInBackground = new Set<TabId>();
+  // Tabs whose link navigation has started. The vouch is for that one
+  // navigation: Chrome fires top-frame onBeforeNavigate once per navigation
+  // (server redirects do not re-fire it), so a second one means the link's
+  // navigation ended without committing - failed, stopped or superseded.
+  const linkNavigationStarted = new Set<TabId>();
 
   const forgetLinkSource = (tabId: TabId) => {
     linkSourceByTabId.delete(tabId);
     openedInBackground.delete(tabId);
+    linkNavigationStarted.delete(tabId);
+  };
+
+  const noteTopFrameNavigationStart = (tabId: TabId, url: string) => {
+    if (url === 'about:blank' || !linkSourceByTabId.has(tabId)) return;
+    if (linkNavigationStarted.has(tabId)) forgetLinkSource(tabId);
+    else linkNavigationStarted.add(tabId);
   };
 
   const backgroundLinkSourceUrl = (tabId: number): string | null => {
@@ -1381,6 +1393,9 @@ export default defineBackground(async () => {
 
   browser.webNavigation.onBeforeNavigate.addListener(async details => {
     if (details.frameId !== 0) return;
+
+    // Before any await, so navigations are counted in the order Chrome fired them.
+    noteTopFrameNavigationStart(numberToTabId(details.tabId), details.url);
 
     // Cold window guard - wait for intentionIndex to be ready
     await ensureReady();

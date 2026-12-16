@@ -145,6 +145,46 @@ describe('the opener only vouches for its own scope', () => {
     expect(h.redirects.map(r => r.tabId)).toContain(2);
   });
 
+  // The link vouches for the navigation it started, not for the tab: a first
+  // load that never commits (DNS failure, offline, stopped) must not leave the
+  // vouch for whatever the user navigates to next in that tab.
+  it('a first load that never commits vouches for nothing after it', async () => {
+    const h = await startBackground({
+      url: source,
+      extraTabs: [backgroundTab()],
+    });
+    await h.browser.windows.onFocusChanged.emit(-1);
+    await openFrom(h, 1);
+    await h.before(protectedUrl, 2);
+    await h.navigate(protectedUrl, 2);
+    expect(h.redirects.map(r => r.tabId)).toContain(2);
+  });
+
+  it('a navigation that supersedes a still-pending first load prompts', async () => {
+    const h = await startBackground({
+      url: source,
+      extraTabs: [backgroundTab()],
+    });
+    await h.browser.windows.onFocusChanged.emit(-1);
+    await openFrom(h, 1);
+    await h.before('https://example.com/public', 2);
+    await h.before(protectedUrl, 2);
+    await h.commit(protectedUrl, 2);
+    expect(h.redirects.map(r => r.tabId)).toContain(2);
+  });
+
+  it('an about:blank load before the page keeps the vouch', async () => {
+    const h = await startBackground({
+      url: source,
+      extraTabs: [backgroundTab()],
+    });
+    await h.browser.windows.onFocusChanged.emit(-1);
+    await openFrom(h, 1);
+    await h.navigate('about:blank', 2);
+    await h.navigate(protectedUrl, 2);
+    expect(h.redirects).toEqual([]);
+  });
+
   it('the opener vouches only for the first page, not later navigations', async () => {
     const h = await startBackground({
       url: source,
